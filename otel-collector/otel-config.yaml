@@ -7,23 +7,27 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
-  # resourcedetection auto-populates Cloud Run metadata (project, region, revision,
-  # instance ID) so the googlecloud exporter can route to the right project without
-  # any hard-coded project ID.
   resourcedetection:
-    detectors: [gcp]
+    detectors: [env, gcp]
   batch:
+    send_batch_max_size: 500
+    send_batch_size: 500
+    timeout: 1s
 
 exporters:
-  googlecloud:
-    # Project is resolved automatically via the resourcedetection processor above.
-    # The Cloud Run service account (apphub-cloudrun-sa) provides auth via ADC.
+  otlphttp:
+    encoding: proto
+    endpoint: https://telemetry.googleapis.com
+    auth:
+      authenticator: googleclientauth
+
+extensions:
+  googleclientauth: {}
 
 service:
+  extensions: [googleclientauth]
   pipelines:
     traces:
       receivers: [otlp]
-      # resourcedetection must run before batch so resource attributes are attached
-      # to spans before they are grouped and sent to Cloud Trace.
-      processors: [resourcedetection, batch]
-      exporters: [googlecloud]
+      processors: [batch, resourcedetection]
+      exporters: [otlphttp]

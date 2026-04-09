@@ -2,13 +2,13 @@ import os
 import google.auth.transport.requests
 import google.oauth2.id_token
 import requests as http_client
+import redis
 from flask import Flask, request, Response, abort
 
 from opentelemetry import trace
+from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.propagate import set_global_textmap
-from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from opentelemetry.propagators.cloud_trace_propagator import CloudTraceFormatPropagator
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.resources import Resource
@@ -17,29 +17,22 @@ from opentelemetry.instrumentation.flask import FlaskInstrumentor
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.resourcedetector.gcp_resource_detector import GoogleCloudResourceDetector
 
-# Accept both W3C traceparent (service-to-service) and X-Cloud-Trace-Context
-# (injected by any upstream Google LB) so the very first hop is visible in
-# Cloud Trace. W3C is checked first; GCP header is the fallback.
-set_global_textmap(CompositePropagator([
-    TraceContextTextMapPropagator(),
-    CloudTraceFormatPropagator(),
-]))
+# Use W3C traceparent only for both extraction and injection.
+# Previously a CompositePropagator also injected X-Cloud-Trace-Context, which
+# caused Cloud Run's proxy to create its own intermediate span and rewrite
+# traceparent before it reached user-location's Flask app — producing a
+# "missing span" in Cloud Trace between web's outgoing GET and user-location's /user.
+set_global_textmap(TraceContextTextMapPropagator())
 
 # ── OTel setup ──────────────────────────────────────────────────────────────
-# Use the GCP-detected resource as the base so cloud.platform, k8s.cluster.name,
-# k8s.namespace.name, k8s.pod.name etc. are populated for AppHub topology.
-# Merge service-specific attributes on top; they take priority.
-_project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "")
+_project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "agentic-marketing-demo")
 _region = os.environ.get("GOOGLE_CLOUD_REGION", "us-central1")
-detected_resource = GoogleCloudResourceDetector(raise_on_error=False).detect()
-resource = detected_resource.merge(
+
+resource = GoogleCloudResourceDetector(raise_on_error=False).detect().merge(
     Resource.create({
         "service.name": "web",
         "service.namespace": "default",
         "gcp.project_id": _project_id,
-        # AppHub identity labels — GKE metadata server does not expose AppHub
-        # context automatically, so we set these explicitly.
-        # They must match the application_id and workload_id registered in apphub.tf.
         "gcp.apphub.application.container": f"projects/{_project_id}",
         "gcp.apphub.application.location": _region,
         "gcp.apphub.application.id": "apphub-demo",
@@ -49,60 +42,84 @@ resource = detected_resource.merge(
     })
 )
 
-_otlp_endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-
 provider = TracerProvider(resource=resource)
+_otlp_endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 if _otlp_endpoint:
-    # SimpleSpanProcessor exports each span synchronously in the request thread.
-    # BatchSpanProcessor starts a background thread that does NOT survive gunicorn's
-    # pre-fork model — forked workers inherit the object but the export thread is dead,
-    # so spans buffer forever and are never sent.
+    # SimpleSpanProcessor exports synchronously — safe under gunicorn pre-fork
+    # (BatchSpanProcessor's background thread dies in forked workers).
     provider.add_span_processor(SimpleSpanProcessor(OTLPSpanExporter()))
 trace.set_tracer_provider(provider)
 
-# Instrument Flask (incoming requests) and requests (outgoing call to Cloud Run).
-# RequestsInstrumentor automatically injects traceparent into outgoing headers.
-# Exclude GKE metadata server endpoints — token fetch calls are internal noise.
+# Exclude metadata/token endpoints — they are internal noise.
 RequestsInstrumentor().instrument(
     excluded_urls="metadata.google.internal,169.254.169.254,oauth2.googleapis.com"
 )
-
 app = Flask(__name__)
 FlaskInstrumentor().instrument_app(app)
-
 tracer = trace.get_tracer(__name__)
 
-USER_SERVICE_URL = os.environ["USER_SERVICE_URL"].rstrip("/")
+USER_SERVICE_URL = os.environ.get("USER_SERVICE_URL", "https://user-location-iupz3py3ha-uc.a.run.app").rstrip("/")
 _auth_req = google.auth.transport.requests.Request()
 
+# ── Redis (direct GKE → Memorystore) ────────────────────────────────────────
+REDIS_HOST = os.environ["REDIS_HOST"]
+REDIS_URI = f"//redis.googleapis.com/projects/{_project_id}/locations/{_region}/instances/apphub-redis"
+redis_client = redis.Redis(host=REDIS_HOST, port=6379, decode_responses=True)
 
-def _id_token() -> str:
-    """Fetch a short-lived OIDC token for calling the Cloud Run service."""
-    return google.oauth2.id_token.fetch_id_token(_auth_req, USER_SERVICE_URL)
 
-
-@app.route("/user")
-def user():
+@app.route("/usercr")
+def usercr():
+    """Call Cloud Run user-location service and return the result."""
     user_id = request.args.get("user_id")
     if not user_id:
-        return {"error": "user_id query parameter is required"}, 400
+        return {"error": "user_id required"}, 400
 
-    downstream = f"{USER_SERVICE_URL}/user"
-    headers = {"Authorization": f"Bearer {_id_token()}"}
-
-    # AppHub topology: a client span emitted by the CALLING service (web) with
-    # peer.service pointing to the CALLED service's AppHub service_id creates the
-    # web → user-location edge in the topology graph.
+    # CLIENT span with gcp.resource.name creates the AppHub topology edge
+    # web → user-location for Cloud Run services.
+    target_uri = f"//run.googleapis.com/projects/{_project_id}/locations/{_region}/services/user-location"
     with tracer.start_as_current_span(
         "user-location.get_user",
-        attributes={"peer.service": "user-location"},
+        kind=SpanKind.CLIENT,
+        attributes={
+            "peer.service": "user-location",
+            "gcp.resource.name": target_uri,
+        },
     ):
-        resp = http_client.get(downstream, params={"user_id": user_id}, headers=headers)
-    return Response(
-        resp.content,
-        status=resp.status_code,
-        content_type=resp.headers.get("Content-Type", "application/json"),
-    )
+        token = google.oauth2.id_token.fetch_id_token(_auth_req, USER_SERVICE_URL)
+        resp = http_client.get(
+            f"{USER_SERVICE_URL}/user",
+            params={"user_id": user_id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    return Response(resp.content, status=resp.status_code, content_type="application/json")
+
+
+@app.route("/userdirect")
+def userdirect():
+    """Read directly from Redis (GKE → Memorystore), bypassing Cloud Run."""
+    user_id = request.args.get("user_id")
+    if not user_id:
+        return {"error": "user_id required"}, 400
+
+    with tracer.start_as_current_span(
+        "web.redis_check",
+        kind=SpanKind.CLIENT,
+        attributes={
+            "peer.service": "apphub-redis",
+            "gcp.resource.name": REDIS_URI,
+            "db.system": "redis",
+            "net.peer.name": REDIS_HOST,
+        },
+    ) as span:
+        try:
+            cached_val = redis_client.get(user_id)
+            if cached_val:
+                return {"result": cached_val, "source": "gke-direct-cache"}
+        except Exception as e:
+            span.set_status(StatusCode.ERROR, str(e))
+
+    return {"status": "miss", "detail": "key not in cache"}, 200
 
 
 @app.route("/healthz")

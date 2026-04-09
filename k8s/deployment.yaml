@@ -28,6 +28,8 @@ spec:
               value: "agentic-marketing-demo"
             - name: GOOGLE_CLOUD_REGION
               value: "us-central1"
+            - name: REDIS_HOST
+              value: "10.105.161.131"
             # Route OTLP telemetry to the GKE managed collector (ClusterIP service).
             # The collector handles GCP auth and exports to Cloud Trace / Cloud Monitoring.
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

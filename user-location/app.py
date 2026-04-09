@@ -12,6 +12,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.flask import FlaskInstrumentor
 from opentelemetry.resourcedetector.gcp_resource_detector import GoogleCloudResourceDetector
+from opentelemetry.trace import SpanKind, StatusCode
 
 # Force W3C Trace Context (traceparent header) for cross-service trace propagation
 set_global_textmap(TraceContextTextMapPropagator())
@@ -58,8 +59,9 @@ FlaskInstrumentor().instrument_app(app)
 tracer = trace.get_tracer(__name__)
 
 # ── Redis client ─────────────────────────────────────────────────────────────
+_redis_host = os.environ["REDIS_HOST"]
 redis_client = redis.Redis(
-    host=os.environ["REDIS_HOST"],
+    host=_redis_host,
     port=int(os.environ.get("REDIS_PORT", 6379)),
     decode_responses=True,
 )
@@ -91,10 +93,11 @@ def get_user():
     # ── 1. Check Redis cache ─────────────────────────────────────────────────
     # Client span from user-location (service.name="user-location") with
     # peer.service="apphub-redis" creates the topology edge in AppHub.
-    with tracer.start_as_current_span("redis.get", attributes={
+    with tracer.start_as_current_span("redis.get", kind=SpanKind.CLIENT, attributes={
         "peer.service": "apphub-redis",
+        "gcp.resource.name": f"//redis.googleapis.com/projects/{_project_id}/locations/us-central1/instances/apphub-redis",
         "db.system": "redis",
-        "net.peer.name": os.environ.get("REDIS_HOST", ""),
+        "net.peer.name": _redis_host,
     }):
         cached = redis_client.get(user_id)
 
@@ -104,28 +107,32 @@ def get_user():
     # ── 2. Fall back to AlloyDB ──────────────────────────────────────────────
     # Client span from user-location with peer.service="apphub-alloydb" creates
     # the topology edge in AppHub.
-    with tracer.start_as_current_span("alloydb.query", attributes={
+    with tracer.start_as_current_span("alloydb.query", kind=SpanKind.CLIENT, attributes={
         "peer.service": "apphub-alloydb",
+        "gcp.resource.name": f"//alloydb.googleapis.com/projects/{_project_id}/locations/us-central1/clusters/apphub-alloydb/instances/apphub-primary",
         "db.system": "postgresql",
         "db.name": DB_NAME,
         "db.user": DB_USER,
         "net.peer.name": ALLOYDB_HOST,
     }):
         conn = _get_db_conn()
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT user_name FROM users WHERE user_id = %s", (user_id,)
-        )
-        row = cursor.fetchone()
-        cursor.close()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT user_name FROM users WHERE user_id = %s", (user_id,)
+            )
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+            conn.close()
 
     if row:
         # Write back to Redis so subsequent lookups are served from cache.
-        with tracer.start_as_current_span("redis.set", attributes={
+        with tracer.start_as_current_span("redis.set", kind=SpanKind.CLIENT, attributes={
             "peer.service": "apphub-redis",
+            "gcp.resource.name": f"//redis.googleapis.com/projects/{_project_id}/locations/us-central1/instances/apphub-redis",
             "db.system": "redis",
-            "net.peer.name": os.environ.get("REDIS_HOST", ""),
+            "net.peer.name": _redis_host,
         }):
             redis_client.set(user_id, row[0])
         return jsonify({"result": row[0], "source": "database"}), 200
